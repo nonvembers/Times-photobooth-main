@@ -17,4 +17,4 @@ logs/prints.json
 # === Operating System Garbage ===
 .DS_Store
 Thumbs.db
-.vscode/
+.vscode/photos/sessions/
