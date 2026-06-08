@@ -1,0 +1,15 @@
+{
+  "name": "times-photobooth",
+  "version": "1.0.0",
+  "description": "Times. Receipt Photobooth — Electron kiosk app",
+  "main": "frontend/main.js",
+  "scripts": {
+    "start": "electron . --no-sandbox",
+    "start-dev": "electron . --no-sandbox --dev"
+  },
+  "devDependencies": {
+    "electron": "^30.0.0"
+  },
+  "author": "Times. Photobooth",
+  "license": "MIT"
+}

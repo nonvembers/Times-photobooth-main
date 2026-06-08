@@ -1,0 +1,20 @@
+# === Python Sandbox ===
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# === Node / Electron Dependencies ===
+node_modules/
+npm-debug.log*
+
+# === Local Photobooth Assets & Runtime Data ===
+# We want to keep the folders, but ignore the actual pictures and logs you generate while testing
+photos/sessions/*.jpg
+logs/*.log
+logs/prints.json
+
+# === Operating System Garbage ===
+.DS_Store
+Thumbs.db
+.vscode/

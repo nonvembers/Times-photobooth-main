@@ -1,0 +1,23 @@
+{
+  "booth_name": "Times.",
+  "price_per_copy": 30,
+  "currency": "THB",
+  "camera_index": 0,
+  "camera_width": 1920,
+  "camera_height": 1080,
+  "printer_vendor_id": "0x0483",
+  "printer_product_id": "0x5720",
+  "printer_interface": "usb",
+  "printer_usb_path": "/dev/usb/lp0",
+  "paper_width_mm": 80,
+  "printable_width_px": 576,
+  "paper_dpi": 203,
+  "placeholder_color_rgb": [0, 252, 25],
+  "placeholder_tolerance": 40,
+  "countdown_seconds": 3,
+  "session_timeout_seconds": 120,
+  "auto_reset_after_print_seconds": 8,
+  "photo_storage_days": 7,
+  "admin_pin": "1234",
+  "debug_mode": false
+}

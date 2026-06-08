@@ -1,0 +1,8 @@
+flask>=3.0
+flask-cors>=4.0
+Pillow>=10.0
+opencv-python-headless>=4.8
+numpy>=1.24
+pyzbar>=0.1.9
+python-escpos>=3.1
+PyMuPDF>=1.23
