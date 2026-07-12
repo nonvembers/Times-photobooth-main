@@ -20,6 +20,12 @@ class CameraManager:
     def __init__(self, cfg: dict):
         self.cfg      = cfg
         self.index    = cfg.get("camera_index", 0)
+        # The live preview is shown mirrored (selfie-style). The browser capture
+        # path bakes that mirror into the uploaded JPEG. When the backend capture
+        # path is used instead (fallback, or headless), match that orientation so
+        # the saved photo looks like what the customer saw. Configurable in case a
+        # future non-selfie setup wants it off.
+        self.mirror_capture = cfg.get("camera_mirror_capture", True)
         self.sim_mode = False   # set True when no real camera found
         self.cap      = None
         self._open()
@@ -61,6 +67,10 @@ class CameraManager:
 
     def is_available(self) -> bool:
         return self.sim_mode or (self.cap is not None and self.cap.isOpened())
+
+    def is_simulated(self) -> bool:
+        """True when no real camera was found and synthetic frames are used."""
+        return self.sim_mode
 
     # ── Frame reading ──────────────────────────────────────────────────────────
 
@@ -143,7 +153,8 @@ class CameraManager:
                 self._read_frame()
 
         frame = self._read_frame()
-        frame = cv2.flip(frame, 1)
+        if self.mirror_capture:
+            frame = cv2.flip(frame, 1)
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         filename  = f"shot_{shot_index}_{timestamp}.jpg"
@@ -156,10 +167,6 @@ class CameraManager:
         log.info(f"Photo saved: {path} ({frame.shape[1]}×{frame.shape[0]})"
                  + (" [SIM]" if self.sim_mode else ""))
         return path
-
-    def read_raw_frame(self):
-        """Returns a raw BGR numpy array for QR scanning."""
-        return self._read_frame()
 
     def release(self):
         if self.cap:

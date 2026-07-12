@@ -38,22 +38,22 @@ logging.basicConfig(
 log = logging.getLogger("photobooth")
 
 # ── Import local modules ───────────────────────────────────────────────────────
-from camera       import CameraManager
-from compositor   import PhotoCompositor
-from printer      import ThermalPrinter
-from slip_verifier import SlipVerifier
-from log_manager  import LogManager
+from camera        import CameraManager
+from compositor    import PhotoCompositor
+from printer       import ThermalPrinter
+from log_manager   import LogManager
+from sms_payment   import SMSPaymentWatcher, detect_modem_port
 
 # ── Flask app ──────────────────────────────────────────────────────────────────
 app    = Flask(__name__)
 CORS(app)  # Allow Electron renderer to call us
 
 # ── Singletons (initialized once) ─────────────────────────────────────────────
-camera    = CameraManager(CFG)
-compositor = PhotoCompositor(CFG, BASE_DIR)
-printer   = ThermalPrinter(CFG)
-verifier  = SlipVerifier(CFG)
-logger_   = LogManager(LOGS_DIR)
+camera      = CameraManager(CFG)
+compositor  = PhotoCompositor(CFG, BASE_DIR)
+printer     = ThermalPrinter(CFG)
+logger_     = LogManager(LOGS_DIR)
+sms_watcher = SMSPaymentWatcher(CFG)  # starts polling in __main__ below
 
 # ═════════════════════════════════════════════════════════════════════════════
 # SESSION STATE
@@ -94,6 +94,7 @@ def reset_session():
         "photos": [],
         "composed_path": None,
     }
+    sms_watcher.clear_watch()   # stale 'verified' must not leak to next customer
     log.info("Session reset")
 
 
@@ -105,7 +106,7 @@ def reset_session():
 def session_start():
     """Called when customer taps Start on welcome screen."""
     reset_session()
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     session["active"] = True
     session["name"]   = data.get("name", "").strip()[:20]
     log.info(f"Session started — name: '{session['name']}'")
@@ -114,8 +115,11 @@ def session_start():
 
 @app.route("/api/session/set_frame", methods=["POST"])
 def session_set_frame():
-    data = request.json or {}
-    frame = int(data.get("frame_type", 1))
+    data = request.get_json(silent=True) or {}
+    try:
+        frame = int(data.get("frame_type", 1))
+    except (TypeError, ValueError):
+        frame = 0
     if frame not in (1, 2, 3, 4):
         return jsonify({"ok": False, "error": "Invalid frame type"}), 400
     session["frame_type"] = frame
@@ -125,14 +129,14 @@ def session_set_frame():
 
 @app.route("/api/session/set_template", methods=["POST"])
 def session_set_template():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     session["template_id"] = data.get("template_id")
     return jsonify({"ok": True})
 
 
 @app.route("/api/session/set_footer_style", methods=["POST"])
 def session_set_footer_style():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     footer_style = data.get("footer_style", "classic")
     if footer_style not in ("classic", "signature", "blank"):
         return jsonify({"ok": False, "error": "Invalid footer style"}), 400
@@ -143,8 +147,11 @@ def session_set_footer_style():
 
 @app.route("/api/session/set_copies", methods=["POST"])
 def session_set_copies():
-    data = request.json or {}
-    copies = int(data.get("copies", 1))
+    data = request.get_json(silent=True) or {}
+    try:
+        copies = int(data.get("copies", 1))
+    except (TypeError, ValueError):
+        copies = 1
     copies = max(1, min(10, copies))
     session["copies"] = copies
     return jsonify({"ok": True, "total_price": copies * CFG["price_per_copy"]})
@@ -185,7 +192,7 @@ def camera_capture():
     Body: { "shot_index": 0 }  — which slot in the strip to fill
     Returns: { "ok": true, "path": "...", "photo_count": N }
     """
-    data      = request.json or {}
+    data      = request.get_json(silent=True) or {}
     shot_index = int(data.get("shot_index", len(session["photos"])))
 
     try:
@@ -255,20 +262,6 @@ def get_photo(index):
         return jsonify({"ok": False, "error": "Index out of range"}), 404
 
 
-@app.route("/api/camera/slip_scan", methods=["GET"])
-def slip_scan():
-    """
-    Grabs a frame and tries to decode a QR code.
-    Returns whether it looks like a valid Thai bank slip.
-    """
-    try:
-        result = verifier.scan_frame(camera)
-        return jsonify(result)
-    except Exception as e:
-        log.error(f"Slip scan error: {e}")
-        return jsonify({"ok": False, "valid": False, "error": str(e)}), 500
-
-
 # ═════════════════════════════════════════════════════════════════════════════
 # ROUTES — Templates
 # ═════════════════════════════════════════════════════════════════════════════
@@ -318,7 +311,7 @@ def compose():
         if not photos:
             return jsonify({"ok": False, "error": "No photos in session"}), 400
 
-        data = request.json or {}
+        data = request.get_json(silent=True) or {}
         mirror = data.get("mirror", False)
 
         output_path = compositor.compose(
@@ -354,6 +347,28 @@ def print_receipt():
     if not session.get("composed_path"):
         return jsonify({"ok": False, "error": "Nothing to print"}), 400
 
+    # Payment gate — SMS verification is the ONLY payment method.
+    # Enable with "require_payment": true in settings.json once the modem is
+    # tested in the field.
+    #
+    # NOTE: this deliberately does NOT skip the gate when the modem is offline.
+    # SMS is the sole door; if the modem drops, prints must stop rather than
+    # silently become free. Staff can still release a print via the hidden
+    # tap-zone on the QR screen (/api/payment/manual_confirm), which is the
+    # intended fallback for modem/network outages.
+    if CFG.get("require_payment", False):
+        if not sms_watcher.payment_verified():
+            if not sms_watcher.is_ready():
+                log.error("Print blocked — payment required but SMS modem is OFFLINE. "
+                          "Staff must confirm manually.")
+                return jsonify({
+                    "ok": False,
+                    "error": "Payment system offline — please ask staff for help",
+                    "modem_offline": True,
+                }), 503
+            log.warning("Print blocked — payment not verified")
+            return jsonify({"ok": False, "error": "Payment not verified"}), 402
+
     copies = session["copies"]
     try:
         printer.print_image(session["composed_path"], copies=copies)
@@ -375,12 +390,101 @@ def print_receipt():
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# ROUTES — Payment (PromptPay SMS verification via A7670E)
+# ═════════════════════════════════════════════════════════════════════════════
+
+@app.route("/api/payment/start", methods=["POST"])
+def payment_start():
+    """
+    Begin watching for a PromptPay SMS confirmation.
+    Amount is derived from session (copies × price_per_copy) — never trusted from frontend.
+    Optional body: { "timeout": 120 }
+    """
+    copies = session.get("copies", 1)
+    amount = copies * CFG["price_per_copy"]
+
+    data = request.get_json(silent=True) or {}
+    try:
+        timeout = int(data.get("timeout", CFG.get("sms_payment_timeout", 120)))
+    except (TypeError, ValueError):
+        timeout = int(CFG.get("sms_payment_timeout", 120))
+    timeout = max(30, min(600, timeout))
+
+    if not sms_watcher.is_ready():
+        # Frontend falls back to manual staff confirmation on 503
+        return jsonify({"ok": False, "error": "SMS modem not connected"}), 503
+
+    sms_watcher.start_watch(amount=amount, timeout_seconds=timeout)
+    log.info(f"Payment watch started: {amount:.2f} THB × {copies} copies, timeout {timeout}s")
+    return jsonify({
+        "ok":      True,
+        "amount":  amount,
+        "copies":  copies,
+        "timeout": timeout,
+    })
+
+
+@app.route("/api/payment/status", methods=["GET"])
+def payment_status():
+    """
+    Poll this every second from the frontend payment screen.
+    Returns current payment watch state.
+    Response: {
+        status: "pending"|"verified"|"timeout"|"cancelled"|"idle",
+        expected_amount: float,
+        verified_amount: float,
+        verified_bank: str,
+        remaining_seconds: int,
+        elapsed_seconds: int,
+    }
+    """
+    status = sms_watcher.check_status()
+    return jsonify({"ok": True, **status})
+
+
+@app.route("/api/payment/cancel", methods=["POST"])
+def payment_cancel():
+    """Cancel the current payment watch (customer went back)."""
+    sms_watcher.cancel_watch()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/payment/manual_confirm", methods=["POST"])
+def payment_manual_confirm():
+    """
+    Staff visually confirmed the payment (hidden tap-zone on the QR screen).
+    Marks the watch verified with bank=MANUAL so /api/print's gate passes,
+    and so the transaction log shows it wasn't SMS-verified.
+    """
+    sms_watcher.manual_override()
+    return jsonify({"ok": True})
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # ROUTES — Admin
 # ═════════════════════════════════════════════════════════════════════════════
 
+@app.route("/api/admin/modem/status", methods=["GET"])
+def modem_status():
+    """Returns A7670E modem health: signal, SIM, network, operator."""
+    return jsonify({"ok": True, **sms_watcher.modem_status()})
+
+
+@app.route("/api/admin/modem/detect", methods=["POST"])
+def modem_detect():
+    """
+    Try to auto-detect the A7670E port.
+    Useful during initial setup.
+    """
+    port = detect_modem_port()
+    if port:
+        return jsonify({"ok": True, "port": port})
+    return jsonify({"ok": False, "error": "No A7670E modem found on any serial port"}), 404
+
+
 @app.route("/api/admin/verify_pin", methods=["POST"])
 def verify_pin():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     ok = data.get("pin") == str(CFG.get("admin_pin", "1234"))
     return jsonify({"ok": ok})
 
@@ -392,7 +496,10 @@ def admin_stats():
 
 @app.route("/api/admin/logs", methods=["GET"])
 def admin_logs():
-    limit = int(request.args.get("limit", 50))
+    try:
+        limit = int(request.args.get("limit", 50))
+    except (TypeError, ValueError):
+        limit = 50
     return jsonify(logger_.get_recent(limit))
 
 
@@ -402,7 +509,8 @@ def upload_template():
         return jsonify({"ok": False, "error": "No file"}), 400
 
     file = request.files["file"]
-    name = request.form.get("name", file.filename.rsplit(".", 1)[0])
+    fname = file.filename or "template.png"
+    name  = request.form.get("name", fname.rsplit(".", 1)[0])
 
     # Sanitise filename → use timestamp as ID
     import time
@@ -412,7 +520,7 @@ def upload_template():
     meta_path = TMPL_DIR / f"{template_id}.json"
 
     # If PDF, convert first page to PNG
-    if file.filename.lower().endswith(".pdf"):
+    if fname.lower().endswith(".pdf"):
         try:
             import fitz  # PyMuPDF
             pdf_bytes = file.read()
@@ -423,6 +531,8 @@ def upload_template():
             pix.save(str(save_path))
         except ImportError:
             return jsonify({"ok": False, "error": "PyMuPDF not installed — upload PNG instead"}), 500
+        except Exception as e:
+            return jsonify({"ok": False, "error": f"PDF conversion failed: {e}"}), 500
     else:
         file.save(str(save_path))
 
@@ -482,7 +592,7 @@ def get_settings():
 
 @app.route("/api/admin/settings", methods=["POST"])
 def update_settings():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     allowed = {"booth_name", "price_per_copy", "countdown_seconds",
                 "auto_reset_after_print_seconds", "admin_pin"}
     for key in allowed:
@@ -500,10 +610,12 @@ def update_settings():
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({
-        "ok":       True,
-        "camera":   camera.is_available(),
-        "printer":  printer.is_available(),
-        "templates": len(list(TMPL_DIR.glob("*.png"))),
+        "ok":         True,
+        "camera":     camera.is_available(),
+        "camera_sim": camera.is_simulated(),
+        "printer":    printer.is_available(),
+        "templates":  len(list(TMPL_DIR.glob("*.png"))),
+        "modem":      sms_watcher.is_ready(),
     })
 
 
@@ -524,5 +636,17 @@ if __name__ == "__main__":
     log.info(f"Base dir: {BASE_DIR}")
     log.info(f"Camera index: {CFG['camera_index']}")
     log.info(f"Printer path: {CFG['printer_usb_path']}")
+
+    # Start SMS payment watcher (non-fatal if modem not plugged in yet)
+    modem_port = CFG.get("sms_port", "/dev/ttyUSB2")
+    log.info(f"SMS modem port: {modem_port}")
+    sms_ok = sms_watcher.start()
+    if sms_ok:
+        log.info("✅ SMS payment watcher running")
+    else:
+        log.warning("⚠️  SMS modem not found — PromptPay SMS verification disabled")
+
     log.info("=" * 60)
-    app.run(host="127.0.0.1", port=5001, debug=CFG.get("debug_mode", False))
+    app.run(host="127.0.0.1", port=5001,
+            debug=CFG.get("debug_mode", False),
+            use_reloader=False)  # reloader would double-open serial + camera

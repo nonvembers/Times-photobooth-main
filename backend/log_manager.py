@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from pathlib import Path
 from datetime import datetime, date
 
@@ -17,6 +18,7 @@ class LogManager:
     def __init__(self, logs_dir: Path):
         self.log_path = logs_dir / "prints.json"
         self.log_path.touch(exist_ok=True)
+        self._lock = threading.Lock()
 
     def log_print(
         self,
@@ -24,9 +26,9 @@ class LogManager:
         frame_type:  int,
         template_id: str | None,
         copies:      int,
-        price:       int,
+        price:       float,
     ):
-        """Appends one transaction record."""
+        """Appends one transaction record. `price` is the session total (copies × unit)."""
         record = {
             "ts":          datetime.now().isoformat(),
             "date":        date.today().isoformat(),
@@ -34,22 +36,24 @@ class LogManager:
             "frame_type":  frame_type,
             "template_id": template_id,
             "copies":      copies,
-            "price":       price,
+            "price":       round(float(price), 2),
         }
-        with open(self.log_path, "a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with self._lock:
+            with open(self.log_path, "a") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
         log.info(f"Logged: {copies}× frame {frame_type} — {price} THB — {name or 'anon'}")
 
     def _load_all(self) -> list[dict]:
         records = []
-        with open(self.log_path) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        records.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
+        with self._lock:
+            with open(self.log_path) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            records.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
         return records
 
     def get_stats(self) -> dict:

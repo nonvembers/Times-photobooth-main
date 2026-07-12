@@ -4,6 +4,7 @@ Uses python-escpos library.
 Printable width: 576 dots (72mm @ 203dpi)
 """
 
+import time
 import logging
 from pathlib import Path
 from PIL import Image
@@ -24,6 +25,11 @@ class ThermalPrinter:
         try:
             from escpos.printer import Usb, File
 
+            # Profile carrying the real printable width in pixels.
+            # Without this, escpos-printer-db's "default" profile reports media
+            # width "Unknown", which breaks image centering and fragment splitting.
+            profile = {"media": {"width": {"pixels": self.print_w}}}
+
             # Try USB device first (by vendor/product ID)
             # Xprinter XP-80T USB IDs
             try:
@@ -32,7 +38,7 @@ class ThermalPrinter:
                     idProduct=0x2016,
                     in_ep=0x82,
                     out_ep=0x01,
-                    profile="default",
+                    profile=profile,
                 )
                 log.info("Printer connected via USB (by VID/PID)")
                 return
@@ -41,7 +47,7 @@ class ThermalPrinter:
 
             # Fallback: connect via file path (/dev/usb/lp0)
             if Path(self.usb_path).exists():
-                self._printer = File(self.usb_path, profile="default")
+                self._printer = File(self.usb_path, profile=profile)
                 log.info(f"Printer connected via file: {self.usb_path}")
                 return
 
@@ -58,7 +64,7 @@ class ThermalPrinter:
     def print_image(self, image_path: str, copies: int = 1):
         """
         Sends image to printer N times, cuts paper after each copy.
-        Image must be pre-sized to printable width (576px).
+        Image is resized to the printer's printable width before sending.
         """
         path = Path(image_path)
         if not path.exists():
@@ -77,34 +83,41 @@ class ThermalPrinter:
             self._simulate_print(img, copies)
             return
 
+        printed = 0
         for i in range(copies):
             log.info(f"Printing copy {i+1}/{copies}…")
-            try:
-                # Initialise printer for each copy
-                self._printer.hw("init")
+            # Per-copy retry — USB thermal printers occasionally time out on
+            # the first raster; a single retry clears most transient failures.
+            last_err = None
+            for attempt in range(2):
+                try:
+                    self._printer.hw("init")
+                    self._printer.set(align="center")
+                    # Print the RESIZED PIL image (not the original file path).
+                    # No center= : the image is already full printable width, and
+                    # center=True raises on profiles whose media width is "Unknown".
+                    self._printer.image(
+                        img,
+                        impl="bitImageRaster",
+                        high_density_vertical=True,
+                        high_density_horizontal=True,
+                    )
+                    self._printer.ln(3)
+                    self._printer.cut(mode="PART")
+                    printed += 1
+                    log.info(f"Copy {i+1} printed and cut ✓")
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    log.warning(f"Copy {i+1} attempt {attempt+1} failed: {e}")
+                    time.sleep(0.3)
+            if last_err is not None:
+                log.error(f"Copy {i+1} failed after retry: {last_err} "
+                          f"({printed}/{copies} printed)")
+                raise last_err
 
-                # Set alignment centre
-                self._printer.set(align="center")
-
-                # Print the image
-                # escpos handles the ESC/POS image protocol internally
-                self._printer.image(
-                    str(path),
-                    impl="bitImageRaster",   # best quality for Xprinter
-                    high_density_vertical=True,
-                    high_density_horizontal=True,
-                    center=True,
-                )
-
-                # Feed a few lines then cut
-                self._printer.ln(3)
-                self._printer.cut(mode="PART")  # partial cut (Xprinter supports this)
-
-                log.info(f"Copy {i+1} printed and cut ✓")
-
-            except Exception as e:
-                log.error(f"Print error on copy {i+1}: {e}")
-                raise
+        log.info(f"Print job complete: {printed}/{copies} copies")
 
     def _simulate_print(self, img: Image.Image, copies: int):
         """
@@ -140,3 +153,13 @@ class ThermalPrinter:
         """Manual cut command."""
         if self._printer:
             self._printer.cut(mode="PART")
+
+    def close(self):
+        """Release the USB/file handle. Safe to call multiple times."""
+        if self._printer:
+            try:
+                self._printer.close()
+            except Exception:
+                pass
+            self._printer = None
+            log.info("Printer connection closed")

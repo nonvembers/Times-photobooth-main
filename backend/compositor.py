@@ -109,6 +109,7 @@ class PhotoCompositor:
         self.base_dir = base_dir
         self.tmpl_dir = base_dir / "templates" / "active"
         self.out_dir  = base_dir / "photos" / "sessions"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
         self.print_w  = cfg.get("printable_width_px", 576)
 
     # ── Public entry point ────────────────────────────────────────────────────
